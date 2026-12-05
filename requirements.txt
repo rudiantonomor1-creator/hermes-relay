@@ -1,0 +1,4 @@
+# Relay hermes-android di Render — hanya aiohttp yang dibutuhkan.
+# Upstream mendeklarasikan aiohttp>=3.9.0 (pyproject.toml, hermes-android 0.6.0).
+# Dipin ke 3.14.5 karena versi itu TERBUKTI deploy di Render (paas-hello, Python 3.14.10).
+aiohttp==3.14.5
