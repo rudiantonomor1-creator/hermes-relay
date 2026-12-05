@@ -1,5 +1,5 @@
 # Render Blueprint: deploy relay hermes-android sebagai Web Service (free tier).
-# Service menjadi https://hermes-relay.onrender.com (TLS diakhiri oleh proxy Render;
+# Service menjadi https://hermes-relay-7zfv.onrender.com (TLS diakhiri oleh proxy Render;
 # relay di belakangnya melayani HTTP polos — JANGAN set ANDROID_RELAY_CERT/KEY).
 #
 # File Python relay (disalin utuh dari upstream raulvidis/hermes-android tag v0.6.0,
@@ -25,4 +25,11 @@ services:
     plan: free
     envVars:
       - key: ANDROID_BRIDGE_TOKEN
+        sync: false
+      # Kunci viewer untuk /live/* (Live HP). HARUS diisi di dashboard Render
+      # (Environment -> Add Environment Variable, tandai Secret), JANGAN
+      # ditulis di repo ini. Nilainya acak 32 karakter; tanpa env ini semua
+      # /live/* gagal tertutup (503). Kunci ini TERPISAH dari token pairing
+      # dan hanya memberi akses lihat+tap via /live/* (bukan API Hermes penuh).
+      - key: LIVE_VIEWER_KEY
         sync: false

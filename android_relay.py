@@ -24,6 +24,7 @@ Command JSON format:
 # to enable wss:// connections. Without these, the relay uses plaintext http.
 
 import asyncio
+import base64
 import hashlib
 import hmac
 import json
@@ -132,6 +133,16 @@ class _RelayState:
         # request_id -> bounded queue of ("message"|"chunk"|"error", payload).
         self.streams: dict[str, asyncio.Queue] = {}
         self.streams_lock: asyncio.Lock | None = None
+
+        # Live-viewer frame cache (server-side; GET /live/frame serves this).
+        # Bounded so a burst of viewer polls cannot make the phone take a
+        # screenshot on every request: a fresh phone fetch happens at most
+        # once per _LIVE_MIN_FRAME_INTERVAL seconds.
+        self.live_frame: bytes | None = None
+        self.live_frame_at: float = 0.0
+        self.live_frame_width: int = 0
+        self.live_frame_height: int = 0
+        self.live_frame_lock: asyncio.Lock | None = None  # created lazily
 
         # Shutdown event
         self.shutdown_event: asyncio.Event | None = None
@@ -398,6 +409,7 @@ def _run_loop(state: _RelayState, ready: threading.Event) -> None:
     state.phone_ws_lock = asyncio.Lock()
     state.pending_lock = asyncio.Lock()
     state.streams_lock = asyncio.Lock()
+    state.live_frame_lock = asyncio.Lock()
     state.shutdown_event = asyncio.Event()
 
     try:
@@ -506,6 +518,21 @@ async def _serve(state: _RelayState, ready: threading.Event) -> None:
             app.router.add_get(path, handler)
         if method in ("POST", "BOTH"):
             app.router.add_post(path, handler)
+
+    # Live-viewer proxy routes (viewer key, not the pairing code).
+    for live_path, live_method in _LIVE_ROUTES.items():
+        async def live_handler(request: web.Request, route_path: str = live_path) -> web.StreamResponse:
+            return await _handle_live(request, state, route_path)
+
+        if live_method == "GET":
+            app.router.add_get(live_path, live_handler)
+        else:
+            app.router.add_post(live_path, live_handler)
+
+    async def live_options_handler(request: web.Request) -> web.StreamResponse:
+        return await _handle_live(request, state, request.path)
+
+    app.router.add_route("OPTIONS", "/live/{tail:.*}", live_options_handler)
 
     runner = web.AppRunner(app)
     state.runner = runner
@@ -948,6 +975,459 @@ async def _fail_inflight(state: _RelayState, reason: str) -> None:
 
     if pending:
         logger.info("Cancelled %d pending requests (%s)", len(pending), reason)
+
+
+# ── Live viewer (/live/*) — server-side proxy for the browser viewer ─────
+#
+# K wants the phone screen LIVE in a browser tab ("seperti browser"), not
+# occasional screenshots. A static web page cannot hold the Hermes pairing
+# code, so the relay itself proxies a narrow, safe subset of the bridge:
+#   GET  /live/status  — phone connected? + cached-frame age/size
+#   GET  /live/frame   — latest phone screenshot as JPEG bytes (cached)
+#   POST /live/tap | /live/tap_text | /live/type | /live/swipe | /live/key
+#        | /live/open_app | /live/intent — input/navigation only
+#
+# Security:
+# - The Hermes pairing code NEVER leaves the server: /live/* authenticates
+#   with a separate viewer key (env LIVE_VIEWER_KEY) sent as the
+#   `X-Viewer-Key` header. The pairing code is used server-side only, when
+#   the relay forwards to the phone over its already-authenticated WS.
+# - No ?key= query-string fallback: query strings are logged by proxies.
+# - No destructive/sensitive actions are exposed here (no SMS, call,
+#   clipboard write, mic, file). Only screen + safe input + navigation.
+# - Rate-limited per IP and the phone screenshot is cached, so a viewer
+#   cannot hammer the phone or the Render free tier.
+# - CORS is open (*) because the viewer key is the auth; the key is never
+#   in the URL and never in page source (K types it once into the viewer;
+#   the viewer stores it in its own state, not in code).
+#
+# If LIVE_VIEWER_KEY is unset, every /live/* call fails closed (503).
+
+_LIVE_MIN_FRAME_INTERVAL = 1.5  # seconds between phone screenshot fetches
+_LIVE_MAX_REQ_PER_MIN = 120  # per-IP sliding window for all /live/* calls
+_LIVE_VIEWER_VERSION = "live-v1"
+
+# {ip: [monotonic timestamps]} — per-IP request times for /live/* throttling.
+_live_rate: dict[str, list[float]] = {}
+_live_rate_lock = threading.Lock()
+
+_LIVE_ALLOWED_KEYS = frozenset(
+    {
+        "back",
+        "home",
+        "recents",
+        "notifications",
+        "power",
+        "quick_settings",
+        "lock_screen",
+        "take_screenshot",
+        "wake",
+    }
+)
+_LIVE_PACKAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$")
+
+
+def _live_viewer_key() -> str | None:
+    """The viewer key from env (Render secret). None/empty = not configured."""
+    val = _env("LIVE_VIEWER_KEY")
+    return val if val else None
+
+
+def _live_cors_headers() -> dict:
+    return {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Headers": "X-Viewer-Key, Content-Type",
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        "Access-Control-Max-Age": "86400",
+    }
+
+
+def _live_rate_ok(ip: str) -> bool:
+    """Per-IP sliding-window throttle for /live/*. True = allowed."""
+    now = time.monotonic()
+    cutoff = now - 60.0
+    with _live_rate_lock:
+        times = [t for t in _live_rate.get(ip, []) if t > cutoff]
+        if len(times) >= _LIVE_MAX_REQ_PER_MIN:
+            _live_rate[ip] = times
+            return False
+        times.append(now)
+        _live_rate[ip] = times
+        return True
+
+
+async def _live_forward(
+    state: "_RelayState", method: str, path: str, params: dict, body: dict
+) -> tuple[int, dict]:
+    """Forward one command to the phone over its WS, server-side auth.
+
+    Mirrors the JSON-command half of _handle_http but without the Bearer
+    check: the caller already verified the viewer key, and the phone WS is
+    already authenticated with the pairing code. Returns (status, result).
+    Raises ConnectionError (no phone / send failed) or TimeoutError.
+    """
+    async with state.phone_ws_lock:
+        ws = state.phone_ws
+        if ws is None or ws.closed:
+            raise ConnectionError(
+                "No phone connected. Open the Hermes app on your phone and connect."
+            )
+
+    request_id = str(uuid.uuid4())
+    command = {
+        "request_id": request_id,
+        "method": method,
+        "path": path,
+        "params": params,
+        "body": body,
+    }
+    future = state.loop.create_future()
+    async with state.pending_lock:
+        state.pending[request_id] = future
+    try:
+        await ws.send_json(command)
+    except Exception as exc:  # noqa: BLE001 -- send failure is a 502, not a crash
+        async with state.pending_lock:
+            state.pending.pop(request_id, None)
+        raise ConnectionError(f"Failed to send command to phone: {exc}") from exc
+    try:
+        response_data = await asyncio.wait_for(future, timeout=_RESPONSE_TIMEOUT)
+    except TimeoutError:
+        async with state.pending_lock:
+            state.pending.pop(request_id, None)
+        raise TimeoutError(
+            f"Phone did not respond within {_RESPONSE_TIMEOUT}s"
+        ) from None
+    except ConnectionError:
+        raise
+    status = response_data.get("status", 200)
+    result = response_data.get("result", {})
+    if not isinstance(result, dict):
+        result = {"value": result}
+    return status, result
+
+
+def _live_extract_image(result: dict) -> tuple[bytes, int, int] | None:
+    """Pull (jpeg_bytes, width, height) out of a /screenshot result.
+
+    The phone returns {"success":..., "data":{"image": base64, "width": w,
+    "height": h, ...}}; accept a top-level "image" as a fallback.
+    Returns None when the payload is missing or not valid base64/JPEG.
+    """
+    data = result.get("data") if isinstance(result.get("data"), dict) else {}
+    b64 = data.get("image") or result.get("image")
+    if not isinstance(b64, str) or not b64:
+        return None
+    try:
+        raw = base64.b64decode(b64, validate=True)
+    except Exception:  # noqa: BLE001 -- bad base64 is a 502, not a crash
+        return None
+    if len(raw) < 3 or raw[:2] != b"\xff\xd8":
+        return None
+    try:
+        width = int(data.get("width") or 0)
+        height = int(data.get("height") or 0)
+    except (TypeError, ValueError):
+        width, height = 0, 0
+    return raw, width, height
+
+
+async def _handle_live(
+    request: web.Request, state: _RelayState, live_path: str
+) -> web.StreamResponse:
+    """Handle one /live/* request (viewer proxy)."""
+    cors = _live_cors_headers()
+
+    # CORS preflight — no auth, no rate limit.
+    if request.method == "OPTIONS":
+        return web.Response(status=204, headers=cors)
+
+    # Viewer-key auth (fail closed when the key is not configured).
+    expected_key = _live_viewer_key()
+    if not expected_key:
+        return web.json_response(
+            {"error": "Live viewer not configured (LIVE_VIEWER_KEY unset)"},
+            status=503,
+            headers=cors,
+        )
+    given_key = request.headers.get("X-Viewer-Key", "")
+    if not _tokens_equal(given_key, expected_key):
+        logger.warning("Live viewer %s rejected — bad viewer key", live_path)
+        return web.json_response({"error": "Unauthorized"}, status=401, headers=cors)
+
+    remote_ip = request.remote or "unknown"
+    if not _live_rate_ok(remote_ip):
+        return web.json_response(
+            {"error": "Too many live viewer requests. Try again later."},
+            status=429,
+            headers=cors,
+        )
+
+    # ── GET /live/status ──────────────────────────────────────────────────
+    if live_path == "/live/status" and request.method == "GET":
+        async with state.phone_ws_lock:
+            ws = state.phone_ws
+            connected = ws is not None and not ws.closed
+        async with state.live_frame_lock:
+            age = (
+                time.monotonic() - state.live_frame_at
+                if state.live_frame is not None
+                else None
+            )
+            width = state.live_frame_width
+            height = state.live_frame_height
+        return web.json_response(
+            {
+                "connected": connected,
+                "viewer": _LIVE_VIEWER_VERSION,
+                "cached_frame_age_s": (round(age, 2) if age is not None else None),
+                "width": width,
+                "height": height,
+            },
+            headers=cors,
+        )
+
+    # ── GET /live/frame ──────────────────────────────────────────────────
+    if live_path == "/live/frame" and request.method == "GET":
+        async with state.live_frame_lock:
+            now = time.monotonic()
+            if (
+                state.live_frame is not None
+                and (now - state.live_frame_at) < _LIVE_MIN_FRAME_INTERVAL
+            ):
+                return web.Response(
+                    body=state.live_frame,
+                    content_type="image/jpeg",
+                    headers={
+                        **cors,
+                        "Cache-Control": "no-store",
+                        "X-Live-Cached": "1",
+                        "X-Live-Width": str(state.live_frame_width),
+                        "X-Live-Height": str(state.live_frame_height),
+                    },
+                )
+            # Fresh fetch (lock held: serialises phone screenshots, so a
+            # burst of viewers cannot stampede the phone).
+            try:
+                _status, result = await _live_forward(
+                    state, "GET", "/screenshot", {}, {}
+                )
+            except ConnectionError as exc:
+                if state.live_frame is not None:
+                    return web.Response(
+                        body=state.live_frame,
+                        content_type="image/jpeg",
+                        headers={
+                            **cors,
+                            "Cache-Control": "no-store",
+                            "X-Live-Stale": "1",
+                            "X-Live-Width": str(state.live_frame_width),
+                            "X-Live-Height": str(state.live_frame_height),
+                        },
+                    )
+                return web.json_response({"error": str(exc)}, status=503, headers=cors)
+            except TimeoutError as exc:
+                if state.live_frame is not None:
+                    return web.Response(
+                        body=state.live_frame,
+                        content_type="image/jpeg",
+                        headers={
+                            **cors,
+                            "Cache-Control": "no-store",
+                            "X-Live-Stale": "1",
+                            "X-Live-Width": str(state.live_frame_width),
+                            "X-Live-Height": str(state.live_frame_height),
+                        },
+                    )
+                return web.json_response({"error": str(exc)}, status=504, headers=cors)
+            extracted = _live_extract_image(result)
+            if extracted is None:
+                if state.live_frame is not None:
+                    return web.Response(
+                        body=state.live_frame,
+                        content_type="image/jpeg",
+                        headers={
+                            **cors,
+                            "Cache-Control": "no-store",
+                            "X-Live-Stale": "1",
+                            "X-Live-Width": str(state.live_frame_width),
+                            "X-Live-Height": str(state.live_frame_height),
+                        },
+                    )
+                return web.json_response(
+                    {"error": "Screenshot could not be decoded"},
+                    status=502,
+                    headers=cors,
+                )
+            jpeg, width, height = extracted
+            state.live_frame = jpeg
+            state.live_frame_at = time.monotonic()
+            state.live_frame_width = width
+            state.live_frame_height = height
+            return web.Response(
+                body=jpeg,
+                content_type="image/jpeg",
+                headers={
+                    **cors,
+                    "Cache-Control": "no-store",
+                    "X-Live-Cached": "0",
+                    "X-Live-Width": str(width),
+                    "X-Live-Height": str(height),
+                },
+            )
+
+    # ── POST /live/* (input / navigation) ────────────────────────────────
+    if request.method == "POST":
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001 -- malformed body is a 400
+            body = None
+        if not isinstance(body, dict):
+            return web.json_response(
+                {"error": "JSON object body required"}, status=400, headers=cors
+            )
+
+        # Validate + map each live action onto the phone bridge route.
+        forward_path: str | None = None
+        forward_body: dict = {}
+        if live_path == "/live/tap":
+            x, y = body.get("x"), body.get("y")
+            if (
+                not isinstance(x, int)
+                or not isinstance(y, int)
+                or isinstance(x, bool)
+                or isinstance(y, bool)
+                or x < 0
+                or y < 0
+                or x > 10000
+                or y > 10000
+            ):
+                return web.json_response(
+                    {"error": "x and y must be integers in 0..10000"},
+                    status=400,
+                    headers=cors,
+                )
+            forward_path, forward_body = "/tap", {"x": x, "y": y}
+        elif live_path == "/live/tap_text":
+            text = body.get("text")
+            if not isinstance(text, str) or not text or len(text) > 500:
+                return web.json_response(
+                    {"error": "text must be a non-empty string (max 500)"},
+                    status=400,
+                    headers=cors,
+                )
+            forward_path, forward_body = "/tap_text", {"text": text}
+        elif live_path == "/live/type":
+            text = body.get("text")
+            if not isinstance(text, str) or not text or len(text) > 2000:
+                return web.json_response(
+                    {"error": "text must be a non-empty string (max 2000)"},
+                    status=400,
+                    headers=cors,
+                )
+            forward_path, forward_body = "/type", {"text": text}
+        elif live_path == "/live/swipe":
+            direction = body.get("direction")
+            if direction not in ("up", "down", "left", "right"):
+                return web.json_response(
+                    {"error": "direction must be up|down|left|right"},
+                    status=400,
+                    headers=cors,
+                )
+            forward_path, forward_body = "/swipe", {"direction": direction}
+        elif live_path == "/live/key":
+            key = body.get("key")
+            if not isinstance(key, str) or key not in _LIVE_ALLOWED_KEYS:
+                return web.json_response(
+                    {"error": "key must be one of: " + ", ".join(sorted(_LIVE_ALLOWED_KEYS))},
+                    status=400,
+                    headers=cors,
+                )
+            forward_path, forward_body = "/press_key", {"key": key}
+        elif live_path == "/live/open_app":
+            package = body.get("package")
+            if (
+                not isinstance(package, str)
+                or len(package) > 200
+                or not _LIVE_PACKAGE_RE.match(package)
+            ):
+                return web.json_response(
+                    {"error": "package must be a valid Android package name"},
+                    status=400,
+                    headers=cors,
+                )
+            forward_path, forward_body = "/open_app", {"package": package}
+        elif live_path == "/live/intent":
+            action = body.get("action")
+            data_uri = body.get("dataUri")
+            package_override = body.get("packageOverride")
+            if not isinstance(action, str) or not action:
+                return web.json_response(
+                    {"error": "action must be a non-empty string"},
+                    status=400,
+                    headers=cors,
+                )
+            # Viewer intents are for opening URLs in a browser/app only.
+            if data_uri is not None and (
+                not isinstance(data_uri, str)
+                or not (
+                    data_uri.startswith("http://")
+                    or data_uri.startswith("https://")
+                )
+            ):
+                return web.json_response(
+                    {"error": "dataUri must be an http(s) URL"},
+                    status=400,
+                    headers=cors,
+                )
+            if package_override is not None and (
+                not isinstance(package_override, str)
+                or not _LIVE_PACKAGE_RE.match(package_override)
+            ):
+                return web.json_response(
+                    {"error": "packageOverride must be a valid package name"},
+                    status=400,
+                    headers=cors,
+                )
+            forward_body = {"action": action}
+            if data_uri is not None:
+                forward_body["dataUri"] = data_uri
+            if package_override is not None:
+                forward_body["packageOverride"] = package_override
+            forward_path = "/intent"
+        else:
+            return web.json_response(
+                {"error": "Unknown live endpoint"}, status=404, headers=cors
+            )
+
+        try:
+            status, result = await _live_forward(
+                state, "POST", forward_path, {}, forward_body
+            )
+        except ConnectionError as exc:
+            return web.json_response({"error": str(exc)}, status=503, headers=cors)
+        except TimeoutError as exc:
+            return web.json_response({"error": str(exc)}, status=504, headers=cors)
+        return web.json_response(result, status=status, headers=cors)
+
+    return web.json_response(
+        {"error": "Unknown live endpoint"}, status=404, headers=cors
+    )
+
+
+# Live-viewer routes (registered separately from _ROUTES: they use the
+# viewer key, not the Hermes pairing code).
+_LIVE_ROUTES = {
+    "/live/status": "GET",
+    "/live/frame": "GET",
+    "/live/tap": "POST",
+    "/live/tap_text": "POST",
+    "/live/type": "POST",
+    "/live/swipe": "POST",
+    "/live/key": "POST",
+    "/live/open_app": "POST",
+    "/live/intent": "POST",
+}
 
 
 # ── HTTP handler (tool side) ─────────────────────────────────────────────────
